@@ -26,7 +26,7 @@
 #include "Shaders.h"
 
 
-HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppShaderBlob)
+HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppShaderBlob, std::string* pErrorText/* = nullptr*/)
 {
 	//ASSERT(*ppShaderBlob == nullptr);
 
@@ -47,12 +47,15 @@ HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefin
 		"main", pTarget, 0, 0, ppShaderBlob, &pErrorBlob);
 
 	if (FAILED(hr)) {
-		ASSERT(0);
+		ASSERT(pErrorText); // a caller that takes the text is prepared for errors
 		SAFE_RELEASE(*ppShaderBlob);
 
 		if (pErrorBlob) {
 			std::string strErrorMsgs((char*)pErrorBlob->GetBufferPointer(), pErrorBlob->GetBufferSize());
 			DLog(strErrorMsgs);
+			if (pErrorText) {
+				*pErrorText = strErrorMsgs.c_str(); // without the terminating zero
+			}
 		} else {
 			DLog(L"Unexpected compiler error");
 		}

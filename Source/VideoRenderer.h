@@ -132,6 +132,8 @@ private:
 
 	CSize m_videoSize, m_videoAspectRatio;
 
+	std::wstring m_strResizeShaderError; // only for the thread that sets the shader, so without a lock
+
 	HRESULT Init(const bool bCreateWindow);
 
 	std::atomic_bool m_bDisplayModeChanging = false;
@@ -287,6 +289,7 @@ public:
 	STDMETHODIMP Flt_GetBool(LPCSTR field, bool* value) override;
 	STDMETHODIMP Flt_GetInt(LPCSTR field,  int*  value) override;
 	STDMETHODIMP Flt_GetInt64(LPCSTR field, __int64* value) override;
+	STDMETHODIMP Flt_GetString(LPCSTR field, LPWSTR* value, unsigned* chars) override;
 	STDMETHODIMP Flt_GetBin(LPCSTR field, LPVOID* value, unsigned* size) override;
 
 	STDMETHODIMP Flt_SetBool(LPCSTR field, bool value) override;
