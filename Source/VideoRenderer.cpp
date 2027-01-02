@@ -1560,6 +1560,15 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBool(LPCSTR field, bool value)
 		return m_VideoProcessor->ClearResizeShader();
 	}
 
+#ifdef _DEBUG
+	if (!strcmp(field, "cmd_newDevice") && value) {
+		CAutoLock cRendererLock(&m_RendererLock);
+
+		m_VideoProcessor->ForgetAdapter();
+		return Init(false);
+	}
+#endif
+
 	if (!strcmp(field, "statsEnable")) {
 		m_Sets.bShowStats = value;
 		m_VideoProcessor->SetShowStats(m_Sets.bShowStats);

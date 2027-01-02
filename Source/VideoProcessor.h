@@ -232,6 +232,9 @@ public:
 
 	virtual IDirect3DDeviceManager9* GetDeviceManager9() { return nullptr; }
 	UINT GetCurrentAdapter() const { return m_nCurrentAdapter; }
+#ifdef _DEBUG
+	void ForgetAdapter() { m_nCurrentAdapter = -1; } // the next Init() makes a new device
+#endif
 
 	virtual BOOL VerifyMediaType(const CMediaType* pmt) = 0;
 	virtual BOOL InitMediaType(const CMediaType* pmt) = 0;
