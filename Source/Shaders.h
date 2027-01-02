@@ -57,7 +57,7 @@ enum :int {
 	SHADER_CONVERT_TO_PQ,
 };
 
-HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppCode);
+HRESULT CompileShader(const std::string& srcCode, const D3D_SHADER_MACRO* pDefines, LPCSTR pTarget, ID3DBlob** ppCode, std::string* pErrorText = nullptr);
 
 HRESULT GetShaderConvertColor(
 	const bool bDX11,

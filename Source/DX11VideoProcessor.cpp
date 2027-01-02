@@ -736,6 +736,8 @@ void CDX11VideoProcessor::ReleaseDevice()
 
 	m_pCorrectionConstants.Release();
 	m_pPostScaleConstants.Release();
+	m_ExtResizeShader.shader.Release();
+	m_pExtResizeShaderValues.Release();
 
 	m_pHDR10ToneMappingConstants.Release();
 	m_pDoViDynamicConstants.Release();
@@ -1649,6 +1651,12 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
 	BufferDesc = { sizeof(PS_EXTSHADER_CONSTANTS), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
 	EXECUTE_ASSERT(S_OK == m_pDevice->CreateBuffer(&BufferDesc, nullptr, &m_pPostScaleConstants));
 
+	BufferDesc = { sizeof(m_ExtResizeShader.values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+	EXECUTE_ASSERT(S_OK == m_pDevice->CreateBuffer(&BufferDesc, nullptr, &m_pExtResizeShaderValues));
+	if (const auto& pCode = m_ExtResizeShader.pCode) {
+		EXECUTE_ASSERT(S_OK == m_pDevice->CreatePixelShader(pCode->GetBufferPointer(), pCode->GetBufferSize(), nullptr, &m_ExtResizeShader.shader));
+	}
+
 	CComPtr<IDXGIFactory1> pDXGIFactory1;
 	hr = pDXGIAdapter->GetParent(IID_PPV_ARGS(&pDXGIFactory1));
 	if (FAILED(hr)) {
@@ -2325,7 +2333,7 @@ HRESULT CDX11VideoProcessor::InitializeD3D11VP(const FmtConvParams_t& params, co
 		superRes = m_iVPSuperRes;
 	}
 
-	m_bVPUseSuperRes = (m_D3D11VP.SetSuperRes(superRes) == S_OK);
+	SetSuperRes(superRes);
 
 	if (m_hWnd && ((m_bVPUseRTXVideoHDR && !m_pDXGISwapChain4)
 			|| (!m_bVPUseRTXVideoHDR && m_pDXGISwapChain4 && !SourceIsHDR()))) {
@@ -3226,7 +3234,11 @@ void CDX11VideoProcessor::UpdateTexures()
 	// TODO: try making w and h a multiple of 128.
 	HRESULT hr = S_OK;
 
-	if (m_D3D11VP.IsReady()) {
+	if (UseExtResizeShader()) {
+		const CRect part = GetExtResizeShaderPart();
+		hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11VP.IsReady() ? m_D3D11OutputFmt : m_InternalTexFmt, part.Width(), part.Height(), Tex2D_DefaultShaderRTarget);
+	}
+	else if (m_D3D11VP.IsReady()) {
 		if (m_bVPScaling) {
 			CSize texsize = m_videoRect.Size();
 			hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, texsize.cx, texsize.cy, Tex2D_DefaultShaderRTarget);
@@ -3436,6 +3448,15 @@ HRESULT CDX11VideoProcessor::ConvertColorPass(ID3D11Texture2D* pRenderTarget)
 		return hr;
 	}
 
+	ID3D11Buffer* pVertexBuffer = m_PSConvColorData.pVertexBuffer;
+	if (UseExtResizeShader()) {
+		hr = FillVertexBuffer(m_pDeviceContext, m_pVertexBuffer, m_srcWidth, m_srcHeight, GetExtResizeShaderPart(), 0, false);
+		if (FAILED(hr)) {
+			return hr;
+		}
+		pVertexBuffer = m_pVertexBuffer;
+	}
+
 	D3D11_VIEWPORT VP;
 	VP.TopLeftX = 0;
 	VP.TopLeftY = 0;
@@ -3470,7 +3491,7 @@ HRESULT CDX11VideoProcessor::ConvertColorPass(ID3D11Texture2D* pRenderTarget)
 		m_pDeviceContext->PSSetConstantBuffers(3, 1, &m_pDoViDynamicConstants.p);
 	}
 	m_pDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-	m_pDeviceContext->IASetVertexBuffers(0, 1, &m_PSConvColorData.pVertexBuffer, &Stride, &Offset);
+	m_pDeviceContext->IASetVertexBuffers(0, 1, &pVertexBuffer, &Stride, &Offset);
 
 	// Draw textured quad onto render target
 	m_pDeviceContext->Draw(4, 0);
@@ -3483,6 +3504,10 @@ HRESULT CDX11VideoProcessor::ConvertColorPass(ID3D11Texture2D* pRenderTarget)
 
 HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation)
 {
+	if (UseExtResizeShader()) {
+		return ExtResizeShaderPass(Tex, pRenderTarget, srcRect, dstRect);
+	}
+
 	HRESULT hr = S_OK;
 	const int w2 = dstRect.Width();
 	const int h2 = dstRect.Height();
@@ -3563,6 +3588,39 @@ HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2
 	}
 
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::ResizeShaderPass() : failed with error {}", HR2Str(hr));
+
+	return hr;
+}
+
+// The shader finds the chosen part of the picture in t0, the size of that texture and the area to fill in b0 (in pixels),
+// the values from outside in b1, and samplers without and with interpolation in s0 and s1.
+// Where the picture is reduced, s1 interpolates only with SampleLevel(..., 0).
+HRESULT CDX11VideoProcessor::ExtResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect)
+{
+	const FLOAT constants[][4] = {
+		{(float)Tex.desc.Width, (float)Tex.desc.Height, 1.0f / Tex.desc.Width, 1.0f / Tex.desc.Height},
+		{(float)dstRect.left, (float)dstRect.top, (float)dstRect.Width(), (float)dstRect.Height()}
+	};
+
+	D3D11_MAPPED_SUBRESOURCE mr;
+	HRESULT hr = m_pDeviceContext->Map(m_pResizeShaderConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mr);
+	if (FAILED(hr)) {
+		DLog(L"CDX11VideoProcessor::ExtResizeShaderPass() : Map() failed with error {}", HR2Str(hr));
+		return hr;
+	}
+
+	memcpy(mr.pData, &constants, sizeof(constants));
+	m_pDeviceContext->Unmap(m_pResizeShaderConstantBuffer, 0);
+
+	m_pDeviceContext->UpdateSubresource(m_pExtResizeShaderValues, 0, nullptr, &m_ExtResizeShader.values, 0, 0);
+	m_pDeviceContext->PSSetConstantBuffers(1, 1, &m_pExtResizeShaderValues.p);
+	m_pDeviceContext->PSSetSamplers(1, 1, &m_pSamplerLinear.p);
+
+	hr = TextureCopyRect(Tex, pRenderTarget, srcRect, dstRect, m_ExtResizeShader.shader, m_pResizeShaderConstantBuffer, 0, false);
+
+	// HDR tone mapping reads b1 too, also when the renderer has nothing to put there
+	ID3D11Buffer* pNullBuffer = nullptr;
+	m_pDeviceContext->PSSetConstantBuffers(1, 1, &pNullBuffer);
 
 	return hr;
 }
@@ -3675,7 +3733,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 	m_bDitherUsed = false;
 	int rotation = m_iRotation;
 
-	CRect rSrc = srcRect;
+	CRect rSrc = UseExtResizeShader() ? GetExtResizeShaderPart() : srcRect;
 	Tex2D_t* pInputTexture = nullptr;
 
 	const UINT numSteps = GetPostScaleSteps();
@@ -3685,6 +3743,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			const bool bNeedShaderTransform =
 				(m_TexConvertOutput.desc.Width != dstRect.Width() || m_TexConvertOutput.desc.Height != dstRect.Height() || m_bFlip
 				|| dstRect.right > m_windowRect.right || dstRect.bottom > m_windowRect.bottom)
+				|| UseExtResizeShader()
 				|| (m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping)); // At least on Nvidia we can sometimes get the "D3D11: Removing Device" error here when HDR Passthrough.
 			if (!bNeedShaderTransform && !numSteps) {
 				m_bVPScalingUseShaders = false;
@@ -3704,6 +3763,13 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		ConvertColorPass(m_TexConvertOutput.pTexture);
 		pInputTexture = &m_TexConvertOutput;
 		rSrc.SetRect(0, 0, m_TexConvertOutput.desc.Width, m_TexConvertOutput.desc.Height);
+	}
+	else if (UseExtResizeShader()) {
+		// nothing to convert, but the shader should find the part alone here too
+		CRect rect(0, 0, m_TexConvertOutput.desc.Width, m_TexConvertOutput.desc.Height);
+		hr = TextureCopyRect(m_TexSrcVideo, m_TexConvertOutput.pTexture, rSrc, rect, m_pPS_Simple, nullptr, 0, false);
+		pInputTexture = &m_TexConvertOutput;
+		rSrc = rect;
 	}
 	else {
 		pInputTexture = &m_TexSrcVideo;
@@ -3728,11 +3794,11 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		CRect rect;
 		rect.IntersectRect(dstRect, CRect(0, 0, pTex->desc.Width, pTex->desc.Height));
 
-		if (m_D3D11VP.IsReady()) {
+		if (m_D3D11VP.IsReady() && !UseExtResizeShader()) { // or the flag could stay set when that shader is gone, and the statistics would name the wrong scaler
 			m_bVPScalingUseShaders = rSrc.Width() != dstRect.Width() || rSrc.Height() != dstRect.Height();
 		}
 
-		if (rSrc != dstRect || rotation != 0) {
+		if (UseExtResizeShader() || rSrc != dstRect || rotation != 0) {
 			hr = ResizeShaderPass(*pInputTexture, pRT, rSrc, dstRect, rotation);
 		} else {
 			pTex = pInputTexture; // Hmm
@@ -3955,6 +4021,12 @@ HRESULT CDX11VideoProcessor::GetCurentImage(long *pDIBImage)
 	const auto backupWndRect = m_windowRect;
 	m_videoRect  = imageRect;
 	m_windowRect = imageRect;
+	const auto pBackupShader = m_ExtResizeShader.shader;
+	if (pBackupShader) {
+		// the saved image is the original frame
+		m_ExtResizeShader.shader.Release();
+		UpdateExtResizeShader();
+	}
 	UpdateTexures();
 	UpdatePostScaleTexures();
 
@@ -3967,6 +4039,10 @@ HRESULT CDX11VideoProcessor::GetCurentImage(long *pDIBImage)
 
 	m_videoRect  = backupVidRect;
 	m_windowRect = backupWndRect;
+	if (pBackupShader) {
+		m_ExtResizeShader.shader = pBackupShader;
+		UpdateExtResizeShader();
+	}
 	UpdateTexures();
 	UpdatePostScaleTexures();
 
@@ -4467,7 +4543,7 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 
 	if (changeSuperRes) {
 		auto superRes = (m_bVPScaling && (m_srcParams.CDepth == 8 || !m_bACMEnabled)) ? m_iVPSuperRes : SUPERRES_Disable;
-		m_bVPUseSuperRes = (m_D3D11VP.SetSuperRes(superRes) == S_OK);
+		SetSuperRes(superRes);
 	}
 
 	UpdateStatsStatic();
@@ -4477,7 +4553,7 @@ void CDX11VideoProcessor::SetRotation(int value)
 {
 	m_iRotation = value;
 	if (m_D3D11VP.IsReady()) {
-		m_D3D11VP.SetRotation(static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(value / 90));
+		m_D3D11VP.SetRotation(static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(UseExtResizeShader() ? 0 : value / 90));
 	}
 }
 
@@ -4588,6 +4664,91 @@ HRESULT CDX11VideoProcessor::AddPostScaleShader(const std::wstring& name, const 
 	}
 
 	return hr;
+}
+
+CRect CDX11VideoProcessor::GetExtResizeShaderPart() const
+{
+	// even numbers of pixels, so that the edges are between chroma samples
+	auto pixels = [](const float part, const UINT size) { return 2 * std::lround(part * size / 2); };
+
+	const auto& [left, top, right, bottom] = m_ExtResizeShader.part;
+	CRect rect(pixels(left, m_srcRectWidth), pixels(top, m_srcRectHeight), pixels(right, m_srcRectWidth), pixels(bottom, m_srcRectHeight));
+	rect.OffsetRect(m_srcRect.TopLeft());
+
+	return rect.IntersectRect(rect, m_srcRect) ? rect : m_srcRect;
+}
+
+// Call it when UseExtResizeShader() gives another answer or the part has changed.
+void CDX11VideoProcessor::UpdateExtResizeShader()
+{
+	SetRotation(m_iRotation);
+	if (m_D3D11VP.IsReady()) {
+		SetSuperRes(m_iVPSuperResWanted);
+	}
+	UpdateTexures();
+}
+
+void CDX11VideoProcessor::SetSuperRes(const int superRes)
+{
+	m_iVPSuperResWanted = superRes;
+	m_bVPUseSuperRes = (m_D3D11VP.SetSuperRes(UseExtResizeShader() ? SUPERRES_Disable : superRes) == S_OK);
+}
+
+HRESULT CDX11VideoProcessor::SetResizeShader(const ResizeShaderData_t& data, std::wstring& error)
+{
+	// compiling can take longer than a frame lasts, so it is done before the lock is taken
+	CComPtr<ID3DBlob> pCode;
+	if (data.code.size()) {
+		std::string errorText;
+		HRESULT hr = CompileShader(data.code, nullptr, "ps_4_0", &pCode, &errorText);
+		if (FAILED(hr)) {
+			error = ConvertUtf8orAnsiToWide(errorText);
+			return hr;
+		}
+	}
+
+	CAutoLock cRendererLock(&m_pFilter->m_RendererLock);
+
+	if (!m_pDevice || (!pCode && !m_ExtResizeShader.pCode)) {
+		return E_ABORT;
+	}
+
+	// the same part can come along with each change of the values
+	const bool update = pCode || (data.part && *data.part != m_ExtResizeShader.part);
+
+	if (pCode) {
+		CComPtr<ID3D11PixelShader> shader;
+		HRESULT hr = m_pDevice->CreatePixelShader(pCode->GetBufferPointer(), pCode->GetBufferSize(), nullptr, &shader);
+		if (FAILED(hr)) {
+			return hr;
+		}
+		m_ExtResizeShader = { L"", pCode, shader }; // what isn't given with new code starts from its default
+		DLog(L"CDX11VideoProcessor::SetResizeShader() : \"{}\" pixel shader set.", data.name);
+	}
+	if (data.name.size()) {
+		m_ExtResizeShader.name = data.name;
+	}
+	if (data.part) {
+		m_ExtResizeShader.part = *data.part;
+	}
+	if (data.values) {
+		m_ExtResizeShader.values = *data.values;
+	}
+	if (update) {
+		UpdateExtResizeShader();
+	}
+
+	return S_OK;
+}
+
+HRESULT CDX11VideoProcessor::ClearResizeShader()
+{
+	if (m_ExtResizeShader.pCode) {
+		m_ExtResizeShader = {};
+		UpdateExtResizeShader();
+	}
+
+	return S_OK;
 }
 
 ISubPicAllocator* CDX11VideoProcessor::GetSubPicAllocator()
@@ -4826,12 +4987,15 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 
 	const UINT dstW = m_videoRect.Width();
 	const UINT dstH = m_videoRect.Height();
-	if (m_iRotation) {
+	if (UseExtResizeShader()) {
+		const CRect part = GetExtResizeShaderPart();
+		str += std::format(L"\nScaling       : {}x{} -> {}x{} {}", part.Width(), part.Height(), dstW, dstH, m_ExtResizeShader.name);
+	} else if (m_iRotation) {
 		str += std::format(L"\nScaling       : {}x{} r{}\u00B0> {}x{}", m_srcRectWidth, m_srcRectHeight, m_iRotation, dstW, dstH);
 	} else {
 		str += std::format(L"\nScaling       : {}x{} -> {}x{}", m_srcRectWidth, m_srcRectHeight, dstW, dstH);
 	}
-	if (m_srcRectWidth != dstW || m_srcRectHeight != dstH) {
+	if (!UseExtResizeShader() && (m_srcRectWidth != dstW || m_srcRectHeight != dstH)) {
 		if (m_D3D11VP.IsReady() && m_bVPScaling && !m_bVPScalingUseShaders) {
 			str.append(L" D3D11");
 			if (m_bVPUseSuperRes && m_srcRectWidth < dstW && m_srcRectHeight < dstH) {

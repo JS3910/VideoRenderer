@@ -1439,6 +1439,10 @@ STDMETHODIMP CMpcVideoRenderer::Flt_GetBool(LPCSTR field, bool* value)
 		return S_OK;
 	}
 
+	if (!strcmp(field, "resizeShader")) {
+		return m_VideoProcessor->GetResizeShaderFilled(*value);
+	}
+
 	return E_INVALIDARG;
 }
 
@@ -1489,6 +1493,29 @@ STDMETHODIMP CMpcVideoRenderer::Flt_GetInt64(LPCSTR field, __int64 *value)
 	return E_INVALIDARG;
 }
 
+STDMETHODIMP CMpcVideoRenderer::Flt_GetString(LPCSTR field, LPWSTR* value, unsigned* chars)
+{
+	CheckPointer(value, E_POINTER);
+	CheckPointer(chars, E_POINTER);
+
+	if (!strcmp(field, "resizeShaderError")) {
+		const size_t len = m_strResizeShaderError.length();
+		LPWSTR buf = (LPWSTR)LocalAlloc(LPTR, (len + 1) * sizeof(WCHAR));
+
+		if (!buf) {
+			return E_OUTOFMEMORY;
+		}
+
+		wcscpy_s(buf, len + 1, m_strResizeShaderError.c_str());
+		*chars = (unsigned)len;
+		*value = buf;
+
+		return S_OK;
+	}
+
+	return E_INVALIDARG;
+}
+
 STDMETHODIMP CMpcVideoRenderer::Flt_GetBin(LPCSTR field, LPVOID* value, unsigned* size)
 {
 	if (!strcmp(field, "displayedImage")) {
@@ -1525,6 +1552,12 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBool(LPCSTR field, bool value)
 
 		m_VideoProcessor->ClearPostScaleShaders();
 		return S_OK;
+	}
+
+	if (!strcmp(field, "cmd_clearResizeShader") && value) {
+		CAutoLock cRendererLock(&m_RendererLock);
+
+		return m_VideoProcessor->ClearResizeShader();
 	}
 
 	if (!strcmp(field, "statsEnable")) {
@@ -1601,7 +1634,7 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetInt(LPCSTR field, int value)
 STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 {
 	if (size > 0) {
-		auto ReadShaderData = [&](std::wstring& shaderName, std::string& shaderCode) {
+		auto ReadShaderData = [&](std::wstring& shaderName, std::string& shaderCode, ResizeShaderData_t* pResizeData = nullptr) {
 			BYTE* p = (BYTE*)value;
 			const BYTE* end = p + size;
 			uint32_t chunkcode;
@@ -1623,9 +1656,27 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 				case FCC('CODE'):
 					shaderCode.assign((LPCSTR)p, chunksize);
 					break;
+				case FCC('PART'):
+					if (pResizeData) {
+						if (chunksize != sizeof(*pResizeData->part)) {
+							return false;
+						}
+						memcpy(&pResizeData->part.emplace(), p, chunksize);
+					}
+					break;
+				case FCC('VALS'):
+					if (pResizeData) {
+						if (chunksize > sizeof(*pResizeData->values)) {
+							return false;
+						}
+						memcpy(&pResizeData->values.emplace(), p, chunksize);
+					}
+					break;
 				}
 				p += chunksize;
 			}
+
+			return p == end;
 		};
 
 		if (!strcmp(field, "cmd_addPreScaleShader")) {
@@ -1651,6 +1702,15 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 				CAutoLock cRendererLock(&m_RendererLock);
 
 				return m_VideoProcessor->AddPostScaleShader(shaderName, shaderCode);
+			}
+		}
+
+		if (!strcmp(field, "cmd_setResizeShader")) {
+			m_strResizeShaderError.clear();
+
+			ResizeShaderData_t data;
+			if (ReadShaderData(data.name, data.code, &data)) {
+				return m_VideoProcessor->SetResizeShader(data, m_strResizeShaderError); // takes the lock itself, after compiling
 			}
 		}
 	}
