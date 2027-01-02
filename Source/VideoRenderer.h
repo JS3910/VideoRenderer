@@ -128,6 +128,14 @@ private:
 
 	bool m_bForceRedrawing = true;
 
+	// While playing, a redraw gives way to the next frame, see IsTimeForRedraw().
+	std::atomic<uint64_t> m_nextFrameTick = 0; // when the next frame is to be presented
+	std::atomic<uint64_t> m_screenTick = 0;    // when the screen has got every picture, at the latest
+	std::atomic<uint64_t> m_refreshTicks = 0;  // one refresh of the screen
+	uint64_t m_frameTicks = 0;                 // from one frame to the next
+	std::atomic_bool m_bFrameWaiting = false;  // a frame waits for the locks, which aren't fair, or is being drawn
+	std::atomic_bool m_bRedrawSkipped = false; // no frame has been drawn since
+
 	bool m_bEnableFullscreenControl = false;
 
 	CSize m_videoSize, m_videoAspectRatio;
@@ -157,6 +165,7 @@ public:
 	// CBaseRenderer
 	HRESULT CheckMediaType(const CMediaType *pmt) override;
 	HRESULT SetMediaType(const CMediaType *pmt) override;
+	BOOL ScheduleSample(IMediaSample* pSample) override;
 	HRESULT DoRenderSample(IMediaSample* pSample) override;
 	HRESULT Receive(IMediaSample* pMediaSample) override;
 
@@ -336,6 +345,8 @@ public:
 	bool m_bFullScreen      = false;
 
 private:
+	bool IsTimeForRedraw() const;
+	void UpdateScreenTick();
 	HRESULT Redraw();
 	void DoAfterChangingDevice();
 };
