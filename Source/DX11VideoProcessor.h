@@ -167,6 +167,18 @@ private:
 	std::vector<ExternalPixelShader11_t> m_pPreScaleShaders;
 	std::vector<ExternalPixelShader11_t> m_pPostScaleShaders;
 	CComPtr<ID3D11Buffer> m_pPostScaleConstants;
+
+	// A shader from outside in place of the resize step, and with it of rotation, flip and super resolution.
+	// All but the shader object is kept when the device is replaced.
+	struct {
+		std::wstring name;
+		CComPtr<ID3DBlob> pCode;
+		CComPtr<ID3D11PixelShader> shader;
+		std::array<float, 4> part = { 0, 0, 1, 1 };
+		std::array<BYTE, 256> values = {};
+	} m_ExtResizeShader;
+	CComPtr<ID3D11Buffer> m_pExtResizeShaderValues;
+
 	CComPtr<ID3D11PixelShader> m_pPSHalfOUtoInterlace;
 	CComPtr<ID3D11PixelShader> m_pPSFinalPass;
 
@@ -211,6 +223,7 @@ private:
 	bool m_bFullScreen = false;
 
 	int m_iVPSuperRes = SUPERRES_Disable;
+	int m_iVPSuperResWanted = SUPERRES_Disable; // the setting, or disabled if it can't be used with this video
 	bool m_bVPUseSuperRes = false; // but it is not exactly
 
 	bool m_bVPRTXVideoHDR = false;
@@ -375,6 +388,10 @@ public:
 	HRESULT AddPreScaleShader(const std::wstring& name, const std::string& srcCode) override;
 	HRESULT AddPostScaleShader(const std::wstring& name, const std::string& srcCode) override;
 
+	HRESULT SetResizeShader(const ResizeShaderData_t& data, std::wstring& error) override;
+	HRESULT ClearResizeShader() override;
+	HRESULT GetResizeShaderFilled(bool& filled) const override { filled = m_ExtResizeShader.pCode; return S_OK; }
+
 	ISubPicAllocator* GetSubPicAllocator() override;
 
 	void SwitchFullScreen(bool set) override;
@@ -382,6 +399,11 @@ public:
 	void SetPGSSubtitles(bool bPGSSubtitles) override;
 
 private:
+	bool UseExtResizeShader() const { return m_ExtResizeShader.shader; } // not while an image is saved
+	CRect GetExtResizeShaderPart() const;
+	void UpdateExtResizeShader();
+	void SetSuperRes(const int superRes);
+
 	void UpdateTexures();
 	void UpdatePostScaleTexures();
 	void UpdateUpscalingShaders();
@@ -392,6 +414,7 @@ private:
 	HRESULT D3D11VPPass(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second);
 	HRESULT ConvertColorPass(ID3D11Texture2D* pRenderTarget);
 	HRESULT ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation);
+	HRESULT ExtResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect);
 	HRESULT FinalPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect);
 
 	void DrawSubtitles(ID3D11Texture2D* pRenderTarget);

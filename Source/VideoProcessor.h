@@ -21,6 +21,8 @@
 #pragma once
 
 #include <evr9.h>
+#include <array>
+#include <optional>
 #include <IMediaSideData.h>
 #include "DisplayConfig.h"
 #include "FrameStats.h"
@@ -73,6 +75,14 @@ inline float SdrToneMappingPeakNits(float maxCLL, float maxMasteringNits, const 
 	}
 	return std::clamp(peak, static_cast<float>(displayNits) + 1.0f, 10000.0f);
 }
+
+// What IExFilterConfig's cmd_setResizeShader was given.
+struct ResizeShaderData_t {
+	std::wstring name;
+	std::string code;
+	std::optional<std::array<float, 4>> part; // left, top, right, bottom, 0 to 1 of the picture
+	std::optional<std::array<BYTE, 256>> values; // what the shader finds in b1
+};
 
 class CMpcVideoRenderer;
 
@@ -222,6 +232,9 @@ public:
 
 	virtual IDirect3DDeviceManager9* GetDeviceManager9() { return nullptr; }
 	UINT GetCurrentAdapter() const { return m_nCurrentAdapter; }
+#ifdef _DEBUG
+	void ForgetAdapter() { m_nCurrentAdapter = -1; } // the next Init() makes a new device
+#endif
 
 	virtual BOOL VerifyMediaType(const CMediaType* pmt) = 0;
 	virtual BOOL InitMediaType(const CMediaType* pmt) = 0;
@@ -264,6 +277,10 @@ public:
 
 	virtual HRESULT AddPreScaleShader(const std::wstring& name, const std::string& srcCode) { return E_NOTIMPL; };
 	virtual HRESULT AddPostScaleShader(const std::wstring& name, const std::string& srcCode) { return E_NOTIMPL; };
+
+	virtual HRESULT SetResizeShader(const ResizeShaderData_t& data, std::wstring& error) { return E_NOTIMPL; };
+	virtual HRESULT ClearResizeShader() { return E_NOTIMPL; };
+	virtual HRESULT GetResizeShaderFilled(bool& filled) const { return E_NOTIMPL; };
 
 	virtual HRESULT GetCurentImage(long *pDIBImage) = 0;
 	virtual HRESULT GetDisplayedImage(BYTE **ppDib, unsigned *pSize) = 0;

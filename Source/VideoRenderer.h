@@ -128,9 +128,19 @@ private:
 
 	bool m_bForceRedrawing = true;
 
+	// While playing, a redraw gives way to the next frame, see IsTimeForRedraw().
+	std::atomic<uint64_t> m_nextFrameTick = 0; // when the next frame is to be presented
+	std::atomic<uint64_t> m_screenTick = 0;    // when the screen has got every picture, at the latest
+	std::atomic<uint64_t> m_refreshTicks = 0;  // one refresh of the screen
+	uint64_t m_frameTicks = 0;                 // from one frame to the next
+	std::atomic_bool m_bFrameWaiting = false;  // a frame waits for the locks, which aren't fair, or is being drawn
+	std::atomic_bool m_bRedrawSkipped = false; // no frame has been drawn since
+
 	bool m_bEnableFullscreenControl = false;
 
 	CSize m_videoSize, m_videoAspectRatio;
+
+	std::wstring m_strResizeShaderError; // only for the thread that sets the shader, so without a lock
 
 	HRESULT Init(const bool bCreateWindow);
 
@@ -155,6 +165,7 @@ public:
 	// CBaseRenderer
 	HRESULT CheckMediaType(const CMediaType *pmt) override;
 	HRESULT SetMediaType(const CMediaType *pmt) override;
+	BOOL ScheduleSample(IMediaSample* pSample) override;
 	HRESULT DoRenderSample(IMediaSample* pSample) override;
 	HRESULT Receive(IMediaSample* pMediaSample) override;
 
@@ -287,6 +298,7 @@ public:
 	STDMETHODIMP Flt_GetBool(LPCSTR field, bool* value) override;
 	STDMETHODIMP Flt_GetInt(LPCSTR field,  int*  value) override;
 	STDMETHODIMP Flt_GetInt64(LPCSTR field, __int64* value) override;
+	STDMETHODIMP Flt_GetString(LPCSTR field, LPWSTR* value, unsigned* chars) override;
 	STDMETHODIMP Flt_GetBin(LPCSTR field, LPVOID* value, unsigned* size) override;
 
 	STDMETHODIMP Flt_SetBool(LPCSTR field, bool value) override;
@@ -333,6 +345,8 @@ public:
 	bool m_bFullScreen      = false;
 
 private:
+	bool IsTimeForRedraw() const;
+	void UpdateScreenTick();
 	HRESULT Redraw();
 	void DoAfterChangingDevice();
 };

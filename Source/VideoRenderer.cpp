@@ -571,6 +571,28 @@ void CMpcVideoRenderer::ProposeNewMediaType()
 	}
 }
 
+BOOL CMpcVideoRenderer::ScheduleSample(IMediaSample* pSample)
+{
+	const BOOL bDrawImage = CBaseVideoRenderer2::ScheduleSample(pSample);
+
+	// The frame is presented as soon as it is drawn, but not earlier than half a refresh before its time, see SyncFrameToStreamTime().
+	// If it is dropped, the next one can come any moment. The same without a clock.
+	const double ticksPerUnit = GetPreciseTicksPerSecond() / UNITS;
+	double ticksLeft = 0;
+	CRefTime rtClock;
+	if (bDrawImage && SUCCEEDED(StreamTime(rtClock))) {
+		ticksLeft = std::max((m_trLastDraw - rtClock) * ticksPerUnit, 0.0);
+		REFERENCE_TIME rtStart, rtEnd;
+		if (m_Sets.bAdjustPresentTime && SUCCEEDED(pSample->GetTime(&rtStart, &rtEnd))) {
+			ticksLeft = std::max((rtStart - rtClock) * ticksPerUnit - m_refreshTicks / 2, ticksLeft);
+		}
+	}
+	m_nextFrameTick = GetPreciseTick() + (uint64_t)ticksLeft;
+	m_frameTicks = (uint64_t)(m_FrameStats.GetAverageFrameDuration() * ticksPerUnit);
+
+	return bDrawImage;
+}
+
 HRESULT CMpcVideoRenderer::DoRenderSample(IMediaSample* pSample)
 {
 	CheckPointer(pSample, E_POINTER);
@@ -581,7 +603,10 @@ HRESULT CMpcVideoRenderer::DoRenderSample(IMediaSample* pSample)
 		m_bSetNewMediaTypeToInputPin = false;
 	}
 
+	m_bRedrawSkipped = false; // this frame shows the newest state
+
 	HRESULT hr = m_VideoProcessor->ProcessSample(pSample);
+	UpdateScreenTick();
 
 	if (SUCCEEDED(hr)) {
 		m_bValidBuffer = true;
@@ -607,7 +632,9 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 
 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
 
+	m_bFrameWaiting = true;
 	HRESULT hr = PrepareReceive(pSample);
+	m_bFrameWaiting = false;
 	ASSERT(m_bInReceive == SUCCEEDED(hr));
 	if (FAILED(hr)) {
 		if (hr == VFW_E_SAMPLE_REJECTED) {
@@ -655,13 +682,17 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 	//  to complete
 	m_bInReceive = FALSE;
 
+	m_bFrameWaiting = true;
+
 	// We must hold both these locks
 	CAutoLock cVideoLock(&m_InterfaceLock);
 
 	// since we gave away the filter wide lock, the sate of the filter could
 	// have chnaged to Stopped
-	if (m_State == State_Stopped)
+	if (m_State == State_Stopped) {
+		m_bFrameWaiting = false;
 		return NOERROR;
+	}
 
 	CAutoLock cRendererLock(&m_RendererLock);
 
@@ -669,7 +700,9 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 
 	if (m_State == State_Running) {
 		Render(m_pMediaSample);
+		m_nextFrameTick += m_frameTicks; // until the next frame has arrived
 	}
+	m_bFrameWaiting = false;
 
 	ClearPendingSample();
 	SendEndOfStream();
@@ -690,6 +723,11 @@ void CMpcVideoRenderer::UpdateDisplayInfo()
 	} else {
 		m_bPrimaryDisplay = false;
 	}
+
+	const auto& refreshRate = m_DisplayConfig.refreshRate;
+	m_refreshTicks = refreshRate.Numerator
+		? GetPreciseTicksPerSecondI() * refreshRate.Denominator / refreshRate.Numerator
+		: GetPreciseTicksPerSecondI() / 60;
 
 	m_VideoProcessor->SetDisplayInfo(m_DisplayConfig, m_bPrimaryDisplay, m_bExclusiveScreen);
 }
@@ -778,6 +816,7 @@ STDMETHODIMP CMpcVideoRenderer::Run(REFERENCE_TIME rtStart)
 	}
 
 	CAutoLock cVideoLock(&m_InterfaceLock);
+	m_nextFrameTick = GetPreciseTick(); // the first frame can come any moment
 	m_filterState = State_Running;
 
 	return CBaseVideoRenderer2::Run(rtStart);
@@ -789,7 +828,13 @@ STDMETHODIMP CMpcVideoRenderer::Pause()
 
 	m_filterState = State_Paused;
 
-	return CBaseVideoRenderer2::Pause();
+	HRESULT hr = CBaseVideoRenderer2::Pause();
+
+	if (m_bRedrawSkipped) {
+		Redraw(); // the frame that it gave way to may not be drawn anymore
+	}
+
+	return hr;
 }
 
 STDMETHODIMP CMpcVideoRenderer::Stop()
@@ -1439,6 +1484,10 @@ STDMETHODIMP CMpcVideoRenderer::Flt_GetBool(LPCSTR field, bool* value)
 		return S_OK;
 	}
 
+	if (!strcmp(field, "resizeShader")) {
+		return m_VideoProcessor->GetResizeShaderFilled(*value);
+	}
+
 	return E_INVALIDARG;
 }
 
@@ -1489,6 +1538,29 @@ STDMETHODIMP CMpcVideoRenderer::Flt_GetInt64(LPCSTR field, __int64 *value)
 	return E_INVALIDARG;
 }
 
+STDMETHODIMP CMpcVideoRenderer::Flt_GetString(LPCSTR field, LPWSTR* value, unsigned* chars)
+{
+	CheckPointer(value, E_POINTER);
+	CheckPointer(chars, E_POINTER);
+
+	if (!strcmp(field, "resizeShaderError")) {
+		const size_t len = m_strResizeShaderError.length();
+		LPWSTR buf = (LPWSTR)LocalAlloc(LPTR, (len + 1) * sizeof(WCHAR));
+
+		if (!buf) {
+			return E_OUTOFMEMORY;
+		}
+
+		wcscpy_s(buf, len + 1, m_strResizeShaderError.c_str());
+		*chars = (unsigned)len;
+		*value = buf;
+
+		return S_OK;
+	}
+
+	return E_INVALIDARG;
+}
+
 STDMETHODIMP CMpcVideoRenderer::Flt_GetBin(LPCSTR field, LPVOID* value, unsigned* size)
 {
 	if (!strcmp(field, "displayedImage")) {
@@ -1526,6 +1598,21 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBool(LPCSTR field, bool value)
 		m_VideoProcessor->ClearPostScaleShaders();
 		return S_OK;
 	}
+
+	if (!strcmp(field, "cmd_clearResizeShader") && value) {
+		CAutoLock cRendererLock(&m_RendererLock);
+
+		return m_VideoProcessor->ClearResizeShader();
+	}
+
+#ifdef _DEBUG
+	if (!strcmp(field, "cmd_newDevice") && value) {
+		CAutoLock cRendererLock(&m_RendererLock);
+
+		m_VideoProcessor->ForgetAdapter();
+		return Init(false);
+	}
+#endif
 
 	if (!strcmp(field, "statsEnable")) {
 		m_Sets.bShowStats = value;
@@ -1601,7 +1688,7 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetInt(LPCSTR field, int value)
 STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 {
 	if (size > 0) {
-		auto ReadShaderData = [&](std::wstring& shaderName, std::string& shaderCode) {
+		auto ReadShaderData = [&](std::wstring& shaderName, std::string& shaderCode, ResizeShaderData_t* pResizeData = nullptr) {
 			BYTE* p = (BYTE*)value;
 			const BYTE* end = p + size;
 			uint32_t chunkcode;
@@ -1623,9 +1710,27 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 				case FCC('CODE'):
 					shaderCode.assign((LPCSTR)p, chunksize);
 					break;
+				case FCC('PART'):
+					if (pResizeData) {
+						if (chunksize != sizeof(*pResizeData->part)) {
+							return false;
+						}
+						memcpy(&pResizeData->part.emplace(), p, chunksize);
+					}
+					break;
+				case FCC('VALS'):
+					if (pResizeData) {
+						if (chunksize > sizeof(*pResizeData->values)) {
+							return false;
+						}
+						memcpy(&pResizeData->values.emplace(), p, chunksize);
+					}
+					break;
 				}
 				p += chunksize;
 			}
+
+			return p == end;
 		};
 
 		if (!strcmp(field, "cmd_addPreScaleShader")) {
@@ -1651,6 +1756,15 @@ STDMETHODIMP CMpcVideoRenderer::Flt_SetBin(LPCSTR field, LPVOID value, int size)
 				CAutoLock cRendererLock(&m_RendererLock);
 
 				return m_VideoProcessor->AddPostScaleShader(shaderName, shaderCode);
+			}
+		}
+
+		if (!strcmp(field, "cmd_setResizeShader")) {
+			m_strResizeShaderError.clear();
+
+			ResizeShaderData_t data;
+			if (ReadShaderData(data.name, data.code, &data)) {
+				return m_VideoProcessor->SetResizeShader(data, m_strResizeShaderError); // takes the lock itself, after compiling
 			}
 		}
 	}
@@ -1871,9 +1985,48 @@ CComPtr<ISubPic> CMpcVideoRenderer::GetSubPic(REFERENCE_TIME rtStart)
 	return pSubPic;
 }
 
+bool CMpcVideoRenderer::IsTimeForRedraw() const
+{
+	if (m_filterState != State_Running) {
+		return true;
+	}
+	if (m_bFrameWaiting) {
+		return false;
+	}
+
+	const uint64_t tick = GetPreciseTick();
+	if (tick > m_nextFrameTick + GetPreciseTicksPerSecondI() / 10) {
+		return true; // no new frame for a tenth of a second: the video stands still
+	}
+
+	// Every picture takes up a refresh of the screen, and Present() can return before the turn of its picture has come.
+	// So count from when the screen has got them all. Nearly a refresh is enough: 30 frames at 59.94 Hz leave no whole one.
+	return std::max<uint64_t>(tick, m_screenTick) + m_refreshTicks * 9 / 10 < m_nextFrameTick;
+}
+
+void CMpcVideoRenderer::UpdateScreenTick()
+{
+	// A picture gets the refresh after the one of the picture before it, or the next one. Windows lets no more than three wait.
+	const uint64_t tick = GetPreciseTick();
+	const uint64_t refreshTicks = m_refreshTicks;
+	m_screenTick = std::clamp(m_screenTick + refreshTicks, tick + refreshTicks, tick + 3 * refreshTicks);
+}
+
 HRESULT CMpcVideoRenderer::Redraw()
 {
+	// If the next frame needs the time that a redraw takes, the redraw is skipped: that frame shows the newest state anyway.
+	m_bRedrawSkipped = true; // before asking, so that Pause() can't miss it
+	if (!IsTimeForRedraw()) {
+		return S_FALSE;
+	}
+
 	CAutoLock cRendererLock(&m_RendererLock);
+
+	if (!IsTimeForRedraw()) { // waiting for the lock can take a whole frame
+		return S_FALSE;
+	}
+	m_bRedrawSkipped = false;
+
 	const auto bDrawFrame = m_bValidBuffer && m_filterState != State_Stopped;
 
 	HRESULT hr = S_OK;
@@ -1882,6 +2035,7 @@ HRESULT CMpcVideoRenderer::Redraw()
 	} else {
 		hr = m_VideoProcessor->FillBlack();
 	}
+	UpdateScreenTick();
 
 	return hr;
 }
