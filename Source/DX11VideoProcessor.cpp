@@ -2309,6 +2309,7 @@ HRESULT CDX11VideoProcessor::InitializeD3D11VP(const FmtConvParams_t& params, co
 		DLog(L"CDX11VideoProcessor::InitializeD3D11VP() : InitVideoProcessor() failed with error {}", HR2Str(hr));
 		return hr;
 	}
+	SetRotation(m_iRotation); // it may have changed while there was no video processor
 
 	hr = m_D3D11VP.InitInputTextures(m_pDevice);
 	if (FAILED(hr)) {
